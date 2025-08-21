@@ -1,6 +1,7 @@
 /*
- * Copyright Google LLC.
- * Copyright Nordic Semiconductor ASA
+ * SPDX-FileCopyrightText: Copyright Google LLC.
+ * SPDX-FileCopyrightText: Copyright Nordic Semiconductor ASA
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Microchip Technology Inc.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,9 +16,142 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/usb/udc.h>
-
 #include <zephyr/logging/log.h>
-LOG_MODULE_REGISTER(udc_sam0, CONFIG_UDC_DRIVER_LOG_LEVEL);
+
+/*
+ * Register access uses the Microchip device family pack definitions. SoCs
+ * using Atmel ASF get the same names and their platform handling from
+ * udc_sam0.h.
+ */
+#if defined(CONFIG_ASF)
+#include "udc_sam0.h"
+#else
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/clock_control/mchp_clock_control.h>
+#include <zephyr/sys/sys_io.h>
+
+#define DT_DRV_COMPAT       microchip_usb_g1_udc
+#define UDC_SAM0_LOG_MODULE udc_mchp_usb_g1
+
+struct sam0_platform_config {
+	const struct device *clock_dev;
+	clock_control_subsys_t mclk_subsys;
+	clock_control_subsys_t gclk_subsys;
+	enum clock_mchp_gclkgen gclk_src;
+	const uint8_t *calib;
+	size_t calib_len;
+	uintptr_t nvm_reg;
+};
+
+/* Clocks and pad calibration mapping are taken from devicetree */
+#define UDC_SAM0_GCLKPERIPH_NODE(n) DT_CHILD(DT_NODELABEL(gclkperiph), usb##n)
+
+#define UDC_SAM0_PLATFORM_DATA_DEFINE(n)					\
+	static const uint8_t sam0_calib_##n[] = DT_INST_PROP(n, calib_mapping)
+
+#define UDC_SAM0_PLATFORM_CONFIG(n)						\
+	.platform = {								\
+		.clock_dev = DEVICE_DT_GET(DT_NODELABEL(clock)),		\
+		.mclk_subsys = (clock_control_subsys_t)				\
+			DT_INST_CLOCKS_CELL_BY_NAME(n, mclk, subsystem),	\
+		.gclk_subsys = (clock_control_subsys_t)				\
+			DT_INST_CLOCKS_CELL_BY_NAME(n, gclk, subsystem),	\
+		.gclk_src = (enum clock_mchp_gclkgen)DT_ENUM_IDX(		\
+			UDC_SAM0_GCLKPERIPH_NODE(n), gclkperiph_src),		\
+		.calib = sam0_calib_##n,					\
+		.calib_len = DT_INST_PROP_LEN(n, calib_mapping),		\
+		.nvm_reg = DT_REG_ADDR(DT_INST_PHANDLE(n, nvm_calib)),		\
+	},
+
+static inline int sam0_platform_clock_enable(const struct sam0_platform_config *platform)
+{
+	struct clock_mchp_subsys_gclkperiph_config gclk_cfg = {
+		.src = platform->gclk_src,
+	};
+	int ret;
+
+	if (!device_is_ready(platform->clock_dev)) {
+		return -ENODEV;
+	}
+
+	ret = clock_control_configure(platform->clock_dev, platform->gclk_subsys, &gclk_cfg);
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = clock_control_on(platform->clock_dev, platform->gclk_subsys);
+	if (ret != 0 && ret != -EALREADY) {
+		return ret;
+	}
+
+	ret = clock_control_on(platform->clock_dev, platform->mclk_subsys);
+	if (ret != 0 && ret != -EALREADY) {
+		(void)clock_control_off(platform->clock_dev, platform->gclk_subsys);
+		return ret;
+	}
+
+	return 0;
+}
+
+static inline int sam0_platform_clock_disable(const struct sam0_platform_config *platform)
+{
+	int first_error = 0;
+	int ret;
+
+	ret = clock_control_off(platform->clock_dev, platform->mclk_subsys);
+	if (ret != 0 && ret != -EALREADY) {
+		first_error = ret;
+	}
+
+	ret = clock_control_off(platform->clock_dev, platform->gclk_subsys);
+	if (ret != 0 && ret != -EALREADY && first_error == 0) {
+		first_error = ret;
+	}
+
+	return first_error;
+}
+
+static inline int sam0_platform_load_padcal(usb_device_registers_t *base,
+					    const struct sam0_platform_config *platform)
+{
+	uint32_t padcal = 0U;
+	uint32_t otp_word = 0U;
+	uintptr_t previous_addr = UINTPTR_MAX;
+
+	if (platform->calib == NULL || platform->calib_len == 0U ||
+	    (platform->calib_len % 4U) != 0U || platform->nvm_reg == 0U) {
+		return -EINVAL;
+	}
+
+	/* calib-mapping is a list of <dst_bit nvm_bit mask default> tuples */
+	for (size_t i = 0U; i < platform->calib_len; i += 4U) {
+		const uint32_t dst = platform->calib[i];
+		const uint32_t bit = platform->calib[i + 1U];
+		const uint32_t mask = platform->calib[i + 2U];
+		const uint32_t def = platform->calib[i + 3U];
+		const uintptr_t addr = platform->nvm_reg + ((bit >> 5U) << 2U);
+		uint32_t value;
+
+		if (addr != previous_addr) {
+			otp_word = sys_read32(addr);
+			previous_addr = addr;
+		}
+
+		value = (otp_word >> (bit & 31U)) & mask;
+		if (value == mask) {
+			value = def & mask;
+		}
+
+		padcal |= value << dst;
+	}
+
+	base->USB_PADCAL = padcal;
+
+	return 0;
+}
+#endif /* CONFIG_ASF */
+
+LOG_MODULE_REGISTER(UDC_SAM0_LOG_MODULE, CONFIG_UDC_DRIVER_LOG_LEVEL);
 
 /*
  * Although the manual refers to this as an "Endpoint Descriptor structure", it
@@ -71,8 +205,9 @@ struct sam0_ep_buffer_desc {
 BUILD_ASSERT(sizeof(struct sam0_ep_buffer_desc) == 32, "Broken endpoint buffer descriptor");
 
 struct udc_sam0_config {
-	UsbDevice *base;
+	usb_device_registers_t *base;
 	struct sam0_ep_buffer_desc *bdt;
+	struct sam0_platform_config platform;
 	size_t num_of_eps;
 	struct udc_ep_config *ep_cfg_in;
 	struct udc_ep_config *ep_cfg_out;
@@ -141,70 +276,10 @@ static inline uint8_t udc_pull_ep_from_bmsk(uint32_t *const bitmap)
 static void sam0_wait_syncbusy(const struct device *dev)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
+	usb_device_registers_t *const base = config->base;
 
-	while (base->SYNCBUSY.reg != 0) {
+	while (base->USB_SYNCBUSY != 0U) {
 	}
-}
-
-static void sam0_load_padcal(const struct device *dev)
-{
-	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
-	uint32_t pad_transn;
-	uint32_t pad_transp;
-	uint32_t pad_trim;
-
-#ifdef USB_FUSES_TRANSN_ADDR
-	pad_transn = *(uint32_t *)USB_FUSES_TRANSN_ADDR;
-#else
-#define NVM_USB_PAD_TRANSN_POS 45
-#define NVM_USB_PAD_TRANSN_SIZE 5
-	pad_transn = (*((uint32_t *)(NVMCTRL_OTP4) +
-			(NVM_USB_PAD_TRANSN_POS / 32)) >>
-		      (NVM_USB_PAD_TRANSN_POS % 32)) &
-		     ((1 << NVM_USB_PAD_TRANSN_SIZE) - 1);
-
-	if (pad_transn == 0x1F) {
-		pad_transn = 5U;
-	}
-#endif
-
-	base->PADCAL.bit.TRANSN = pad_transn;
-
-#ifdef USB_FUSES_TRANSP_ADDR
-#define NVM_USB_PAD_TRANSP_POS 50
-#define NVM_USB_PAD_TRANSP_SIZE 5
-	pad_transp = *(uint32_t *)USB_FUSES_TRANSP_ADDR;
-#else
-	pad_transp = (*((uint32_t *)(NVMCTRL_OTP4) +
-			(NVM_USB_PAD_TRANSP_POS / 32)) >>
-		      (NVM_USB_PAD_TRANSP_POS % 32)) &
-		     ((1 << NVM_USB_PAD_TRANSP_SIZE) - 1);
-
-	if (pad_transp == 0x1F) {
-		pad_transp = 29U;
-	}
-#endif
-
-	base->PADCAL.bit.TRANSP = pad_transp;
-
-#ifdef USB_FUSES_TRIM_ADDR
-	pad_trim = *(uint32_t *)USB_FUSES_TRIM_ADDR;
-#else
-#define NVM_USB_PAD_TRIM_POS 55
-#define NVM_USB_PAD_TRIM_SIZE 3
-	pad_trim = (*((uint32_t *)(NVMCTRL_OTP4) +
-		      (NVM_USB_PAD_TRIM_POS / 32)) >>
-		    (NVM_USB_PAD_TRIM_POS % 32)) &
-		   ((1 << NVM_USB_PAD_TRIM_SIZE) - 1);
-
-	if (pad_trim == 0x7) {
-		pad_trim = 3U;
-	}
-#endif
-
-	base->PADCAL.bit.TRIM = pad_trim;
 }
 
 static uint8_t sam0_get_bd_size(const uint16_t mps)
@@ -243,37 +318,38 @@ static struct sam0_ep_buffer_desc *sam0_get_ebd(const struct device *dev, const 
 	return &config->bdt[USB_EP_GET_IDX(ep)];
 }
 
-static UsbDeviceEndpoint *sam0_get_ep_reg(const struct device *dev, const uint8_t ep)
+static usb_device_endpoint_registers_t *sam0_get_ep_reg(const struct device *dev,
+							 const uint8_t ep)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
+	const uint8_t ep_idx = USB_EP_GET_IDX(ep);
 
-	return &base->DeviceEndpoint[USB_EP_GET_IDX(ep)];
+	return &config->base->DEVICE_ENDPOINT[ep_idx];
 }
 
 static int sam0_prep_out(const struct device *dev,
 			 struct net_buf *const buf, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 	struct sam0_ep_buffer_desc *const bd = sam0_get_ebd(dev, ep_cfg->addr);
 	const uint16_t size = MIN(16383U, net_buf_tailroom(buf));
 	unsigned int lock_key;
 
-	if (!endpoint->EPSTATUS.bit.BK0RDY) {
+	if ((endpoint->USB_EPSTATUS & USB_DEVICE_EPSTATUS_BK0RDY_Msk) == 0U) {
 		LOG_ERR("ep 0x%02x buffer is used by the controller", ep_cfg->addr);
 		return -EBUSY;
 	}
 
 	lock_key = irq_lock();
 	if (ep_cfg->addr != USB_CONTROL_EP_OUT) {
-		bd->bank0.addr = (uintptr_t)buf->data;
+		bd->bank0.addr = (uintptr_t)(buf->data + buf->len);
 		bd->bank0.byte_count = 0;
 
 		bd->bank0.multi_packet_size = size;
 		bd->bank0.size = sam0_get_bd_size(udc_mps_ep_size(ep_cfg));
 	}
 
-	endpoint->EPSTATUSCLR.bit.BK0RDY = 1;
+	endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_BK0RDY_Msk;
 	irq_unlock(lock_key);
 
 	LOG_DBG("Prepare OUT ep 0x%02x size %u", ep_cfg->addr, size);
@@ -284,12 +360,12 @@ static int sam0_prep_out(const struct device *dev,
 static int sam0_prep_in(const struct device *dev,
 			struct net_buf *const buf, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 	struct sam0_ep_buffer_desc *const bd = sam0_get_ebd(dev, ep_cfg->addr);
 	const uint16_t len = MIN(16383U, buf->len);
 	unsigned int lock_key;
 
-	if (endpoint->EPSTATUS.bit.BK1RDY) {
+	if ((endpoint->USB_EPSTATUS & USB_DEVICE_EPSTATUS_BK1RDY_Msk) != 0U) {
 		LOG_ERR("ep 0x%02x buffer is used by the controller", ep_cfg->addr);
 		return -EAGAIN;
 	}
@@ -303,7 +379,7 @@ static int sam0_prep_in(const struct device *dev,
 	bd->bank1.byte_count = len;
 	bd->bank1.auto_zlp = 0;
 
-	endpoint->EPSTATUSSET.bit.BK1RDY = 1;
+	endpoint->USB_EPSTATUSSET = USB_DEVICE_EPSTATUSSET_BK1RDY_Msk;
 	irq_unlock(lock_key);
 
 	LOG_DBG("Prepare IN ep 0x%02x length %u", ep_cfg->addr, len);
@@ -460,7 +536,7 @@ static void sam0_handle_setup_isr(const struct device *dev)
 static void sam0_handle_out_isr(const struct device *dev, const uint8_t ep)
 {
 	struct sam0_ep_buffer_desc *const bd = sam0_get_ebd(dev, ep);
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep);
 	struct udc_sam0_data *const priv = udc_get_private(dev);
 	struct udc_ep_config *ep_cfg = udc_get_ep_cfg(dev, ep);
 	struct net_buf *buf;
@@ -496,7 +572,7 @@ static void sam0_handle_out_isr(const struct device *dev, const uint8_t ep)
 			/* This is the same as sam0_prep_out() would do for the
 			 * control OUT endpoint, but shorter.
 			 */
-			endpoint->EPSTATUSCLR.bit.BK0RDY = 1;
+			endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_BK0RDY_Msk;
 		} else {
 			err = sam0_prep_out(dev, buf, ep_cfg);
 			__ASSERT(err == 0, "Failed to start new OUT transaction");
@@ -545,22 +621,22 @@ static void sam0_handle_in_isr(const struct device *dev, const uint8_t ep)
 
 static void ALWAYS_INLINE handle_ep_isr(const struct device *dev, const uint8_t idx)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, idx);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, idx);
 	uint32_t intflag;
 
-	intflag = endpoint->EPINTFLAG.reg;
+	intflag = endpoint->USB_EPINTFLAG;
 	/* Clear endpoint interrupt flags */
-	endpoint->EPINTFLAG.reg = intflag;
+	endpoint->USB_EPINTFLAG = intflag;
 
-	if (intflag & USB_DEVICE_EPINTFLAG_TRCPT1) {
+	if (intflag & USB_DEVICE_EPINTFLAG_TRCPT1_Msk) {
 		sam0_handle_in_isr(dev, idx | USB_EP_DIR_IN);
 	}
 
-	if (intflag & USB_DEVICE_EPINTFLAG_TRCPT0) {
+	if (intflag & USB_DEVICE_EPINTFLAG_TRCPT0_Msk) {
 		sam0_handle_out_isr(dev, idx);
 	}
 
-	if (intflag & USB_DEVICE_EPINTFLAG_RXSTP) {
+	if (intflag & USB_DEVICE_EPINTFLAG_RXSTP_Msk) {
 		sam0_handle_setup_isr(dev);
 	}
 
@@ -569,8 +645,8 @@ static void ALWAYS_INLINE handle_ep_isr(const struct device *dev, const uint8_t 
 static void sam0_isr_handler(const struct device *dev)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
-	uint32_t epintsmry = base->EPINTSMRY.reg;
+	usb_device_registers_t *const base = config->base;
+	uint32_t epintsmry = base->USB_EPINTSMRY;
 	uint32_t intflag;
 
 	/* Check endpoint interrupts bit-by-bit */
@@ -582,34 +658,34 @@ static void sam0_isr_handler(const struct device *dev)
 		idx++;
 	}
 
-	intflag = base->INTFLAG.reg;
+	intflag = base->USB_INTFLAG;
 	/* Clear interrupt flags */
-	base->INTFLAG.reg = intflag;
+	base->USB_INTFLAG = intflag;
 
 	if (IS_ENABLED(CONFIG_UDC_ENABLE_SOF) &&
-	    (intflag & USB_DEVICE_INTFLAG_SOF)) {
+	    (intflag & USB_DEVICE_INTFLAG_SOF_Msk)) {
 		udc_submit_sof_event(dev);
 	}
 
-	if (intflag & USB_DEVICE_INTFLAG_EORST) {
-		UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, 0);
+	if (intflag & USB_DEVICE_INTFLAG_EORST_Msk) {
+		usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, 0);
 
 		/* Re-enable control endpoint interrupts */
-		endpoint->EPINTENSET.reg = USB_DEVICE_EPINTENSET_TRCPT0 |
-					   USB_DEVICE_EPINTENSET_TRCPT1 |
-					   USB_DEVICE_EPINTENSET_RXSTP;
+		endpoint->USB_EPINTENSET = USB_DEVICE_EPINTFLAG_TRCPT0_Msk |
+					   USB_DEVICE_EPINTFLAG_TRCPT1_Msk |
+					   USB_DEVICE_EPINTFLAG_RXSTP_Msk;
 
 		udc_submit_event(dev, UDC_EVT_RESET, 0);
 	}
 
-	if (intflag & USB_DEVICE_INTFLAG_SUSPEND) {
+	if (intflag & USB_DEVICE_INTFLAG_SUSPEND_Msk) {
 		if (!udc_is_suspended(dev)) {
 			udc_set_suspended(dev, true);
 			udc_submit_event(dev, UDC_EVT_SUSPEND, 0);
 		}
 	}
 
-	if (intflag & USB_DEVICE_INTFLAG_EORSM) {
+	if (intflag & USB_DEVICE_INTFLAG_EORSM_Msk) {
 		if (udc_is_suspended(dev)) {
 			udc_set_suspended(dev, false);
 			udc_submit_event(dev, UDC_EVT_RESUME, 0);
@@ -622,7 +698,7 @@ static void sam0_isr_handler(const struct device *dev)
 	 * GPIO pin for VBUS state detection (e.g. PA7 on SAM R21 Xplained Pro).
 	 */
 
-	if (intflag & USB_DEVICE_INTFLAG_RAMACER) {
+	if (intflag & USB_DEVICE_INTFLAG_RAMACER_Msk) {
 		udc_submit_event(dev, UDC_EVT_ERROR, -EINVAL);
 	}
 }
@@ -645,15 +721,15 @@ static int udc_sam0_ep_enqueue(const struct device *dev,
 
 static int udc_sam0_ep_dequeue(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 	unsigned int lock_key;
 
 	lock_key = irq_lock();
 
 	if (USB_EP_DIR_IS_IN(ep_cfg->addr)) {
-		endpoint->EPSTATUSCLR.bit.BK1RDY = 1;
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_BK1RDY_Msk;
 	} else {
-		endpoint->EPSTATUSSET.bit.BK0RDY = 1;
+		endpoint->USB_EPSTATUSSET = USB_DEVICE_EPSTATUSSET_BK0RDY_Msk;
 	}
 
 	udc_ep_cancel_queued(dev, ep_cfg);
@@ -679,7 +755,7 @@ static void setup_control_out_ep(const struct device *dev)
 
 static int udc_sam0_ep_enable(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 	uint8_t type;
 
 	switch (ep_cfg->attributes & USB_EP_TRANSFER_TYPE_MASK) {
@@ -701,17 +777,19 @@ static int udc_sam0_ep_enable(const struct device *dev, struct udc_ep_config *co
 
 	if (ep_cfg->addr == USB_CONTROL_EP_OUT) {
 		setup_control_out_ep(dev);
-		endpoint->EPINTENSET.reg = USB_DEVICE_EPINTENSET_RXSTP;
+		endpoint->USB_EPINTENSET = USB_DEVICE_EPINTFLAG_RXSTP_Msk;
 	}
 
 	if (USB_EP_DIR_IS_IN(ep_cfg->addr)) {
-		endpoint->EPCFG.bit.EPTYPE1 = type;
-		endpoint->EPSTATUSCLR.bit.BK1RDY = 1;
-		endpoint->EPINTENSET.reg = USB_DEVICE_EPINTENSET_TRCPT1;
+		endpoint->USB_EPCFG = (endpoint->USB_EPCFG & ~USB_DEVICE_EPCFG_EPTYPE1_Msk) |
+				      USB_DEVICE_EPCFG_EPTYPE1(type);
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_BK1RDY_Msk;
+		endpoint->USB_EPINTENSET = USB_DEVICE_EPINTFLAG_TRCPT1_Msk;
 	} else {
-		endpoint->EPCFG.bit.EPTYPE0 = type;
-		endpoint->EPSTATUSSET.bit.BK0RDY = 1;
-		endpoint->EPINTENSET.reg = USB_DEVICE_EPINTENSET_TRCPT0;
+		endpoint->USB_EPCFG = (endpoint->USB_EPCFG & ~USB_DEVICE_EPCFG_EPTYPE0_Msk) |
+				      USB_DEVICE_EPCFG_EPTYPE0(type);
+		endpoint->USB_EPSTATUSSET = USB_DEVICE_EPSTATUSSET_BK0RDY_Msk;
+		endpoint->USB_EPINTENSET = USB_DEVICE_EPINTFLAG_TRCPT0_Msk;
 	}
 
 	LOG_DBG("Enable ep 0x%02x", ep_cfg->addr);
@@ -721,18 +799,20 @@ static int udc_sam0_ep_enable(const struct device *dev, struct udc_ep_config *co
 
 static int udc_sam0_ep_disable(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 
 	if (ep_cfg->addr == USB_CONTROL_EP_OUT) {
-		endpoint->EPINTENCLR.reg = USB_DEVICE_EPINTENCLR_RXSTP;
+		endpoint->USB_EPINTENCLR = USB_DEVICE_EPINTFLAG_RXSTP_Msk;
 	}
 
 	if (USB_EP_DIR_IS_IN(ep_cfg->addr)) {
-		endpoint->EPINTENCLR.reg = USB_DEVICE_EPINTENCLR_TRCPT1;
-		endpoint->EPCFG.bit.EPTYPE1 = 0;
+		endpoint->USB_EPINTENCLR = USB_DEVICE_EPINTFLAG_TRCPT1_Msk;
+		endpoint->USB_EPCFG = (endpoint->USB_EPCFG & ~USB_DEVICE_EPCFG_EPTYPE1_Msk) |
+				      USB_DEVICE_EPCFG_EPTYPE1(0);
 	} else {
-		endpoint->EPINTENCLR.reg = USB_DEVICE_EPINTENCLR_TRCPT0;
-		endpoint->EPCFG.bit.EPTYPE0 = 0;
+		endpoint->USB_EPINTENCLR = USB_DEVICE_EPINTFLAG_TRCPT0_Msk;
+		endpoint->USB_EPCFG = (endpoint->USB_EPCFG & ~USB_DEVICE_EPCFG_EPTYPE0_Msk) |
+				      USB_DEVICE_EPCFG_EPTYPE0(0);
 	}
 
 	LOG_DBG("Disable ep 0x%02x", ep_cfg->addr);
@@ -742,12 +822,12 @@ static int udc_sam0_ep_disable(const struct device *dev, struct udc_ep_config *c
 
 static int udc_sam0_ep_set_halt(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 
 	if (USB_EP_DIR_IS_IN(ep_cfg->addr)) {
-		endpoint->EPSTATUSSET.bit.STALLRQ1 = 1;
+		endpoint->USB_EPSTATUSSET = USB_DEVICE_EPSTATUSSET_STALLRQ1_Msk;
 	} else {
-		endpoint->EPSTATUSSET.bit.STALLRQ0 = 1;
+		endpoint->USB_EPSTATUSSET = USB_DEVICE_EPSTATUSSET_STALLRQ0_Msk;
 	}
 
 	LOG_DBG("Set halt ep 0x%02x", ep_cfg->addr);
@@ -760,7 +840,7 @@ static int udc_sam0_ep_set_halt(const struct device *dev, struct udc_ep_config *
 
 static int udc_sam0_ep_clear_halt(const struct device *dev, struct udc_ep_config *const ep_cfg)
 {
-	UsbDeviceEndpoint *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
+	usb_device_endpoint_registers_t *const endpoint = sam0_get_ep_reg(dev, ep_cfg->addr);
 	struct udc_sam0_data *const priv = udc_get_private(dev);
 
 	if (USB_EP_GET_IDX(ep_cfg->addr) == 0) {
@@ -768,11 +848,11 @@ static int udc_sam0_ep_clear_halt(const struct device *dev, struct udc_ep_config
 	}
 
 	if (USB_EP_DIR_IS_IN(ep_cfg->addr)) {
-		endpoint->EPSTATUSCLR.bit.STALLRQ1 = 1;
-		endpoint->EPSTATUSCLR.bit.DTGLIN = 1;
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_STALLRQ1_Msk;
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_DTGLIN_Msk;
 	} else {
-		endpoint->EPSTATUSCLR.bit.STALLRQ0 = 1;
-		endpoint->EPSTATUSCLR.bit.DTGLOUT = 1;
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_STALLRQ0_Msk;
+		endpoint->USB_EPSTATUSCLR = USB_DEVICE_EPSTATUSCLR_DTGLOUT_Msk;
 	}
 
 	if (USB_EP_GET_IDX(ep_cfg->addr) != 0 && !udc_ep_is_busy(ep_cfg)) {
@@ -791,14 +871,10 @@ static int udc_sam0_ep_clear_halt(const struct device *dev, struct udc_ep_config
 static int udc_sam0_set_address(const struct device *dev, const uint8_t addr)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
+	usb_device_registers_t *const base = config->base;
 
 	LOG_DBG("Set new address %u for %s", addr, dev->name);
-	if (addr != 0) {
-		base->DADD.reg = addr | USB_DEVICE_DADD_ADDEN;
-	} else {
-		base->DADD.reg = 0;
-	}
+	base->USB_DADD = (addr != 0U) ? (addr | USB_DEVICE_DADD_ADDEN_Msk) : 0U;
 
 	return 0;
 }
@@ -806,10 +882,10 @@ static int udc_sam0_set_address(const struct device *dev, const uint8_t addr)
 static int udc_sam0_host_wakeup(const struct device *dev)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
+	usb_device_registers_t *const base = config->base;
 
 	LOG_DBG("Remote wakeup from %s", dev->name);
-	base->CTRLB.bit.UPRSM = 1;
+	base->USB_CTRLB |= USB_DEVICE_CTRLB_UPRSM_Msk;
 
 	return 0;
 }
@@ -825,40 +901,25 @@ static int udc_sam0_enable(const struct device *dev)
 {
 	const struct udc_sam0_config *config = dev->config;
 	const struct pinctrl_dev_config *const pcfg = config->pcfg;
-	UsbDevice *const base = config->base;
+	usb_device_registers_t *const base = config->base;
 	int ret;
 
-#ifdef MCLK
-	/* Enable the clock in MCLK */
-	MCLK->APBBMASK.bit.USB_ = 1;
-
-	/* Enable the GCLK - use 48 MHz source */
-	GCLK->PCHCTRL[USB_GCLK_ID].reg = GCLK_PCHCTRL_GEN(2) | GCLK_PCHCTRL_CHEN;
-
-	while (GCLK->SYNCBUSY.reg) {
+	ret = sam0_platform_clock_enable(&config->platform);
+	if (ret != 0) {
+		LOG_ERR("Failed to enable USB clocks (%d)", ret);
+		return ret;
 	}
-#else
-	/* Enable the clock in PM */
-	PM->APBBMASK.bit.USB_ = 1;
-
-	/* Enable the GCLK */
-	GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID_USB | GCLK_CLKCTRL_GEN_GCLK0 |
-			    GCLK_CLKCTRL_CLKEN;
-
-	while (GCLK->STATUS.bit.SYNCBUSY) {
-	}
-#endif
 
 	/* Reset controller */
-	base->CTRLA.bit.SWRST = 1;
+	base->USB_CTRLA |= USB_CTRLA_SWRST_Msk;
 	sam0_wait_syncbusy(dev);
 
 	/*
 	 * Change QOS values to have the best performance and correct USB
 	 * behaviour.
 	 */
-	base->QOSCTRL.bit.CQOS = 2;
-	base->QOSCTRL.bit.DQOS = 2;
+	base->USB_QOSCTRL = (base->USB_QOSCTRL & ~(USB_QOSCTRL_CQOS_Msk | USB_QOSCTRL_DQOS_Msk)) |
+			    USB_QOSCTRL_CQOS(2) | USB_QOSCTRL_DQOS(2);
 
 	ret = pinctrl_apply_state(pcfg, PINCTRL_STATE_DEFAULT);
 	if (ret) {
@@ -866,12 +927,16 @@ static int udc_sam0_enable(const struct device *dev)
 		return ret;
 	}
 
-	sam0_load_padcal(dev);
+	ret = sam0_platform_load_padcal(base, &config->platform);
+	if (ret != 0) {
+		LOG_ERR("Failed to load USB pad calibration (%d)", ret);
+		return ret;
+	}
 
-	base->CTRLA.reg = USB_CTRLA_MODE_DEVICE | USB_CTRLA_RUNSTDBY;
-	base->CTRLB.reg = USB_DEVICE_CTRLB_SPDCONF_FS;
+	base->USB_CTRLA = USB_CTRLA_MODE_DEVICE | USB_CTRLA_RUNSTDBY_Msk;
+	base->USB_CTRLB = USB_DEVICE_CTRLB_SPDCONF_FS;
 
-	base->DESCADD.reg = (uintptr_t)config->bdt;
+	base->USB_DESCADD = (uintptr_t)config->bdt;
 
 	if (udc_ep_enable_internal(dev, USB_CONTROL_EP_OUT,
 				   USB_EP_TYPE_CONTROL, 64, 0)) {
@@ -885,16 +950,15 @@ static int udc_sam0_enable(const struct device *dev)
 		return -EIO;
 	}
 
-	base->INTENSET.reg = USB_DEVICE_INTENSET_EORSM |
-			     USB_DEVICE_INTENSET_EORST |
-			     USB_DEVICE_INTENSET_SUSPEND;
+	base->USB_INTENSET = USB_DEVICE_INTFLAG_EORSM_Msk | USB_DEVICE_INTFLAG_EORST_Msk |
+			     USB_DEVICE_INTFLAG_SUSPEND_Msk;
 	if (IS_ENABLED(CONFIG_UDC_ENABLE_SOF)) {
-		base->INTENSET.reg = USB_DEVICE_INTENSET_SOF;
+		base->USB_INTENSET = USB_DEVICE_INTFLAG_SOF_Msk;
 	}
 
-	base->CTRLA.bit.ENABLE = 1;
+	base->USB_CTRLA |= USB_CTRLA_ENABLE_Msk;
 	sam0_wait_syncbusy(dev);
-	base->CTRLB.bit.DETACH = 0;
+	base->USB_CTRLB &= ~USB_DEVICE_CTRLB_DETACH_Msk;
 
 	config->irq_enable_func(dev);
 	LOG_DBG("Enable device %s", dev->name);
@@ -905,11 +969,12 @@ static int udc_sam0_enable(const struct device *dev)
 static int udc_sam0_disable(const struct device *dev)
 {
 	const struct udc_sam0_config *config = dev->config;
-	UsbDevice *const base = config->base;
+	usb_device_registers_t *const base = config->base;
+	int ret;
 
 	config->irq_disable_func(dev);
-	base->CTRLB.bit.DETACH = 1;
-	base->CTRLA.bit.ENABLE = 0;
+	base->USB_CTRLB |= USB_DEVICE_CTRLB_DETACH_Msk;
+	base->USB_CTRLA &= ~USB_CTRLA_ENABLE_Msk;
 	sam0_wait_syncbusy(dev);
 
 	if (udc_ep_disable_internal(dev, USB_CONTROL_EP_OUT)) {
@@ -922,25 +987,11 @@ static int udc_sam0_disable(const struct device *dev)
 		return -EIO;
 	}
 
-#ifdef MCLK
-	/* Disable 48 MHz clock source in GCLK */
-	GCLK->PCHCTRL[USB_GCLK_ID].reg = 0;
-
-	/* Disable the clock in MCLK */
-	MCLK->APBBMASK.bit.USB_ = 0;
-
-	while (GCLK->SYNCBUSY.reg) {
+	ret = sam0_platform_clock_disable(&config->platform);
+	if (ret != 0) {
+		LOG_ERR("Failed to disable USB clocks (%d)", ret);
+		return ret;
 	}
-#else
-	/* Disable clock source in GCLK */
-	GCLK->CLKCTRL.reg = 0;
-
-	/* Disable the clock in PM */
-	PM->APBBMASK.bit.USB_ = 0;
-
-	while (GCLK->STATUS.bit.SYNCBUSY) {
-	}
-#endif
 
 	LOG_DBG("Disable device %s", dev->name);
 
@@ -1056,8 +1107,6 @@ static const struct udc_api udc_sam0_api = {
 	.ep_dequeue = udc_sam0_ep_dequeue,
 };
 
-#define DT_DRV_COMPAT atmel_sam0_usb
-
 #define UDC_SAM0_IRQ_ENABLE(i, n)						\
 	IRQ_CONNECT(DT_INST_IRQ_BY_IDX(n, i, irq),				\
 		    DT_INST_IRQ_BY_IDX(n, i, priority),				\
@@ -1096,6 +1145,7 @@ static void udc_sam0_irq_disable_func_##n(const struct device *dev)		\
 										\
 	static __aligned(sizeof(void *)) struct sam0_ep_buffer_desc		\
 		sam0_bdt_##n[DT_INST_PROP(n, num_bidir_endpoints)];		\
+	UDC_SAM0_PLATFORM_DATA_DEFINE(n);					\
 										\
 	static void udc_sam0_thread_##n(void *dev, void *arg1, void *arg2)	\
 	{									\
@@ -1125,8 +1175,9 @@ static void udc_sam0_irq_disable_func_##n(const struct device *dev)		\
 		ep_cfg_in_##n[DT_INST_PROP(n, num_bidir_endpoints)];		\
 										\
 	static const struct udc_sam0_config udc_sam0_config_##n = {		\
-		.base = (UsbDevice *)DT_INST_REG_ADDR(n),			\
+		.base = (usb_device_registers_t *)DT_INST_REG_ADDR(n),		\
 		.bdt = sam0_bdt_##n,						\
+		UDC_SAM0_PLATFORM_CONFIG(n)					\
 		.num_of_eps = DT_INST_PROP(n, num_bidir_endpoints),		\
 		.ep_cfg_in = ep_cfg_out_##n,					\
 		.ep_cfg_out = ep_cfg_in_##n,					\
